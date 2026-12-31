@@ -86,7 +86,8 @@ There is a C interface at the end of `include/bunsui.h`, and a Python one over i
 - Pin the host memory. Other host memory works too, but only over the direct route.
 - Keep source and destination alive and unchanged until the copy is done.
 - Do not submit inside a CUDA graph capture. Use `plan` there.
-- Use one pool per process: pools do not know of each other's copies.
+- Several processes may each have a pool. Pools of the same user see each other's copies through `/dev/shm`: a link that another process uses gets a smaller part. With two processes that copy to the GPUs at the same time, this brought up to 13% on our machine, and nothing when both copy to the GPU with the slow link. It does not give one process priority over another: an urgent copy next to background copies of another process was at most 10% faster, in one of two runs not at all. Containers must share `/dev/shm` for that (`--ipc=host`). `Options::share = false` or `BUNSUI_SHARE=0` turns it off.
+- Copies that do not go through a pool are not seen, also those that you issue yourself after `plan`.
 - Each GPU that relays keeps 16 MB of staging memory per direction (`Options::ring`).
 
 ## Build
@@ -96,15 +97,16 @@ Linux, C++17, CUDA toolkit.
 ```sh
 cmake -B build
 cmake --build build
-ctest --test-dir build --output-on-failure   # "split" needs no GPU, "gpu" does
+ctest --test-dir build --output-on-failure   # "split" and "board" need no GPU, the others do
 ```
 
-Or compile `src/bunsui.cpp` into your project; it is one file and two headers.
+Or compile the two files in `src` into your project, with `include` on the path.
 
 ## How it works
 
 - At the start the pool measures the speed and the latency of every route.
 - For each copy it solves for the time at which all routes would end together, given what is already on the links. Routes that would not help get nothing, so small copies stay on the direct link.
+- Each pool writes into shared memory until when its copies keep each link busy. Copies of different processes run side by side on a link, so the pool counts with a share of its speed until the others are done. The entries are points in time: those of a killed process are over by themselves.
 - A relayed part goes through a ring of buffers on the relaying GPU, so that its two steps overlap. This detour is needed: a plain `cudaMemcpyAsync` from the host to another GPU takes the link of the *destination*, whichever stream it is on. (A kernel on the relaying GPU that reads host memory and writes to the other GPU works as well.)
 
 ## License

@@ -45,6 +45,7 @@ struct Options {
     bool relay = true;              // false: only direct routes
     size_t piece = 1024 * 1024;     // of the background copies, a demand copy waits for at most two of them per link
     size_t ring = 16 * 1024 * 1024; // staging memory on each relaying device, per direction
+    bool share = true; // know of the copies of other pools, also those of other processes of this user (/dev/shm)
     bool log = false;
 };
 

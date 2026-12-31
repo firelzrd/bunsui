@@ -1,10 +1,12 @@
 #include "bunsui.h"
+#include "bunsui_board.h"
 #include "bunsui_split.h"
 
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <mutex>
@@ -88,8 +90,10 @@ struct TicketState {
     std::vector<EventPtr> ends; // of the parts
 };
 
-struct Link {                                   // of one device with the host, one direction
-    double free_at = 0;                         // estimate, us
+struct Link {                   // of one device with the host, one direction
+    uint64_t key = 0;           // the same in all processes
+    double free_at = 0;         // estimate, us
+    double work_at[2] = {0, 0}; // as free_at, had the link no other pools: demand, background. This is what they see
     std::deque<std::pair<EventPtr, bool>> open; // ends of the copies on it, and whether they belong to the background
     std::vector<cudaStream_t> streams; // 0: copies that wait for nothing, the others in turn, so that a waiting copy
                                        // does not hold up the rest
@@ -127,6 +131,7 @@ struct Pool::Impl {
     };
 
     std::vector<PeerInfo> peers;
+    std::unique_ptr<Board> board; // NULL: the pool does not know of the others
     std::deque<Ticket> background;
     std::thread worker;
     bool stop = false;
@@ -147,6 +152,12 @@ struct Pool::Impl {
         return e;
     }
 
+    int dir_of(const Link & l) const { return &l >= links[1].data() && &l < links[1].data() + links[1].size(); }
+
+    Load others(const Link & l, bool bg) const {
+        return board ? board->others(l.key, dir_of(l), bg, now_us()) : Load();
+    }
+
     // us until the link is free. The estimate counts only while copies are really open
     double backlog(Link & l) {
         while (!l.open.empty() && cudaEventQuery(l.open.front().first->e) == cudaSuccess) {
@@ -154,6 +165,13 @@ struct Pool::Impl {
         }
         if (l.open.empty()) {
             l.free_at = 0;
+            if (l.work_at[0] != 0 || l.work_at[1] != 0) {
+                l.work_at[0] = l.work_at[1] = 0;
+                if (board) {
+                    board->busy(l.key, dir_of(l), false, 0);
+                    board->busy(l.key, dir_of(l), true, 0);
+                }
+            }
             return 0;
         }
         return std::max(1.0, l.free_at - now_us());
@@ -204,7 +222,13 @@ struct Pool::Impl {
                 end = g.busy[i] = record(r.via, o);
             }
         }
-        l.free_at = now_us() + q + r.latency + size / r.speed;
+        const Load load = others(l, false);
+        const double now = now_us(), work = r.latency + size / r.speed;
+        l.free_at = now + RouteState{r.speed, r.latency, q, load.us, load.n}.end(size);
+        l.work_at[bg] = std::max(now, l.work_at[bg]) + work;
+        if (board) {
+            board->busy(l.key, dir, bg, l.work_at[bg]);
+        }
         l.open.push_back({end, bg});
         return end;
     }
@@ -254,7 +278,13 @@ struct Pool::Impl {
         const auto rs = host_routes(r, dir, dev);
         std::vector<RouteState> st;
         for (const Route & x : rs) {
-            st.push_back({x.speed, x.latency, backlog(links[dir][x.via])});
+            Link & l = links[dir][x.via];
+            // their background copies give way, but not the pieces that are under way
+            Load load = others(l, false);
+            const Load pieces = others(l, true);
+            load.us += pieces.us;
+            load.n = std::max(load.n, pieces.n);
+            st.push_back({x.speed, x.latency, backlog(l), load.us, load.n});
         }
         const auto part = split(size, st);
         size_t at = 0;
@@ -294,6 +324,7 @@ struct Pool::Impl {
                         Link & k = links[dir][x.via];
                         backlog(k);
                         const bool demand =
+                            others(k, false).n > 0 ||
                             std::any_of(k.open.begin(), k.open.end(), [](const auto & o) { return !o.second; });
                         if (demand || k.open.size() >= 2 || t->issued >= r.size) {
                             continue;
@@ -348,7 +379,34 @@ struct Pool::Impl {
         return best;
     }
 
+    std::string bus(int d) const {
+        char b[32] = {};
+        CK(cudaDeviceGetPCIBusId(b, sizeof b, d));
+        return b;
+    }
+
+    uint64_t route_key(int a, int b, int via, bool relayed) const {
+        const auto place = [&](int d) {
+            return d == RAM ? std::string("RAM") : bus(d);
+        };
+        return Board::key(place(a) + ">" + place(b) + "/" + bus(via) + (relayed ? "r" : "d"));
+    }
+
+    // a speed is measured, or taken from the board if other pools may be at work
+    template <class F> void speed_of(uint64_t key, bool known, double & speed, double & latency, F && f) {
+        if (known && board && board->speed(key, speed, latency)) {
+            return;
+        }
+        const size_t N = 16 * 1024 * 1024;
+        latency = f(4096);
+        speed = N / std::max(1.0, f(N) - latency);
+        if (board) {
+            board->set_speed(key, speed, latency);
+        }
+    }
+
     void measure() {
+        const bool known = board && board->company();
         const size_t N = 16 * 1024 * 1024;
         char * host;
         CK(cudaMallocHost((void **)&host, N));
@@ -393,8 +451,7 @@ struct Pool::Impl {
                         },
                         5);
                 };
-                p.latency = f(4096);
-                p.speed = N / std::max(1.0, f(N) - p.latency);
+                speed_of(route_key(a, b, a, false), known, p.speed, p.latency, f);
             }
         }
         for (int dir = 0; dir < 2; ++dir) {
@@ -409,8 +466,8 @@ struct Pool::Impl {
                             },
                             5);
                     };
-                    r.latency = f(4096);
-                    r.speed = N / std::max(1.0, f(N) - r.latency);
+                    speed_of(dir ? route_key(d, RAM, r.via, r.relayed) : route_key(RAM, d, r.via, r.relayed), known,
+                             r.speed, r.latency, f);
                     return r;
                 };
                 route[dir][d].push_back(fit({d, false, 1e4, 0}));
@@ -502,7 +559,35 @@ Pool::Pool(const std::vector<int> & devices, const Options & options) : impl(new
             p.peer[a * n + b] = p.new_stream(a);
         }
     }
-    p.measure();
+    const char * env = getenv("BUNSUI_SHARE");
+    if (options.share && !(env && std::string(env) == "0")) {
+        p.board.reset(new Board());
+        if (!p.board->open()) {
+            p.board.reset();
+            if (options.log) {
+                fprintf(stderr, "bunsui: no shared memory, the copies of other processes are not seen\n");
+            }
+        }
+    }
+    for (int dir = 0; dir < 2; ++dir) {
+        for (int d : devices) {
+            p.links[dir][d].key = Board::key(p.bus(d));
+        }
+    }
+    if (p.board) {
+        // one after the other: two pools that measure at once would measure half the speed
+        struct Lock {
+            Board & b;
+
+            explicit Lock(Board & x) : b(x) { b.lock(); }
+
+            ~Lock() { b.unlock(); }
+        } lock(*p.board);
+
+        p.measure();
+    } else {
+        p.measure();
+    }
     p.worker = std::thread([this] { impl->work(); });
     if (options.log) {
         for (const RouteInfo & r : routes()) {
