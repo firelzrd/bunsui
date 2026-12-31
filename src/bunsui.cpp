@@ -15,8 +15,17 @@
 
 namespace bunsui {
 
-static void check(cudaError_t e, const char * what) {
+// CUDA keeps an error until somebody asks for it. One that is handled here must not turn up in the cudaGetLastError()
+// of the caller
+static cudaError_t quiet(cudaError_t e) {
     if (e != cudaSuccess) {
+        cudaGetLastError();
+    }
+    return e;
+}
+
+static void check(cudaError_t e, const char * what) {
+    if (quiet(e) != cudaSuccess) {
         throw std::runtime_error(std::string("bunsui: ") + what + ": " + cudaGetErrorString(e));
     }
 }
@@ -160,7 +169,7 @@ struct Pool::Impl {
 
     // us until the link is free. The estimate counts only while copies are really open
     double backlog(Link & l) {
-        while (!l.open.empty() && cudaEventQuery(l.open.front().first->e) == cudaSuccess) {
+        while (!l.open.empty() && quiet(cudaEventQuery(l.open.front().first->e)) == cudaSuccess) {
             l.open.pop_front();
         }
         if (l.open.empty()) {
@@ -235,8 +244,7 @@ struct Pool::Impl {
 
     static bool pinned(const void * p) {
         cudaPointerAttributes a = {};
-        if (cudaPointerGetAttributes(&a, p) != cudaSuccess) {
-            cudaGetLastError();
+        if (quiet(cudaPointerGetAttributes(&a, p)) != cudaSuccess) {
             return false;
         }
         return a.type == cudaMemoryTypeHost;
@@ -313,7 +321,7 @@ struct Pool::Impl {
                     background.pop_front();
                     continue;
                 }
-                const bool ready = !t->after || cudaEventQuery(t->after->e) ==
+                const bool ready = !t->after || quiet(cudaEventQuery(t->after->e)) ==
                                                     cudaSuccess; // a piece that waits would only block its link
                 if (ready && r.src_place != RAM && r.dst_place != RAM) {
                     issue_rest(*t);
@@ -336,10 +344,11 @@ struct Pool::Impl {
                         any = true;
                     }
                     if (t->ends.size() > 64) {
-                        t->ends.erase(
-                            std::remove_if(t->ends.begin(), t->ends.end(),
-                                           [](const EventPtr & e) { return cudaEventQuery(e->e) == cudaSuccess; }),
-                            t->ends.end());
+                        t->ends.erase(std::remove_if(t->ends.begin(), t->ends.end(),
+                                                     [](const EventPtr & e) {
+                                                         return quiet(cudaEventQuery(e->e)) == cudaSuccess;
+                                                     }),
+                                      t->ends.end());
                     }
                 }
             } catch (const std::exception & e) {
@@ -427,9 +436,8 @@ struct Pool::Impl {
                     continue;
                 }
                 CK(cudaSetDevice(a));
-                const cudaError_t e = cudaDeviceEnablePeerAccess(b, 0);
+                const cudaError_t e = quiet(cudaDeviceEnablePeerAccess(b, 0));
                 if (e != cudaSuccess && e != cudaErrorPeerAccessAlreadyEnabled) {
-                    cudaGetLastError();
                     continue;
                 }
                 peers[a * n_all + b].ok = true;
@@ -497,8 +505,7 @@ struct Pool::Impl {
         }
         CK(cudaSetDevice(v));
         g.n = opt.ring / g.slot;
-        if (g.n < 2 || cudaMalloc((void **)&g.mem, g.n * g.slot) != cudaSuccess) {
-            cudaGetLastError();
+        if (g.n < 2 || quiet(cudaMalloc((void **)&g.mem, g.n * g.slot)) != cudaSuccess) {
             g.mem = nullptr;
             return false;
         }
@@ -692,7 +699,7 @@ bool Pool::done(const Ticket & t) {
         return false;
     }
     for (const auto & e : t->ends) {
-        const cudaError_t q = cudaEventQuery(e->e);
+        const cudaError_t q = quiet(cudaEventQuery(e->e));
         if (q == cudaErrorNotReady) {
             return false;
         }
